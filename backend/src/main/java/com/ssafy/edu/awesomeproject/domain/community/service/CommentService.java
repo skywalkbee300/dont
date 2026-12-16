@@ -25,6 +25,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -173,55 +175,45 @@ public class CommentService {
         int pageNumber = normalizePage(page);
         int pageSize = normalizeSize(size, 10);
 
-        List<Comment> allComments =
-                commentRepository.findByPost_IdAndStatusInOrderByIdAsc(
-                        post.getId(), READABLE_COMMENT_STATUSES);
-        Map<Long, Comment> commentById = indexComments(allComments);
+        return getRepliesFromDatabase(postId, rootCommentId, userId, pageNumber, pageSize);
+    }
 
-        List<CommentReplySummary> replies =
-                allComments.stream()
-                        .filter(comment -> comment.getParentComment() != null)
-                        .map(
-                                comment -> {
-                                    RootResolution resolution = resolveRoot(comment, commentById);
-                                    if (!resolution.rootId().equals(rootCommentId)) {
-                                        return null;
-                                    }
+    private GetCommentReplyListResult getRepliesFromDatabase(
+            Long postId, Long rootId, Long userId, int page, int size) {
+        Page<Comment> replies = commentRepository.findReplyPage(
+                postId, rootId, READABLE_COMMENT_STATUSES, PageRequest.of(page, size));
+        var likes = countReplyLikes(replies.getContent().stream().map(Comment::getId).toList());
+        var content = replies.getContent().stream().map(comment -> {
+            Comment parent = comment.getParentComment();
+            var resolution = new RootResolution(
+                    rootId, parent.getId(), parent.getUser().getNickname(), comment.getReplyDepth());
+            return toReply(comment, resolution, userId, likes);
+        }).toList();
+        return new GetCommentReplyListResult(content, page, size,
+                Math.toIntExact(replies.getTotalElements()), replies.getTotalPages(), replies.hasNext());
+    }
 
-                                    return new CommentReplySummary(
-                                            comment.getId(),
-                                            comment.getParentComment() == null
-                                                    ? null
-                                                    : comment.getParentComment().getId(),
-                                            resolution.replyToCommentId(),
-                                            resolution.replyToNickname(),
-                                            resolution.depth(),
-                                            comment.getStatus().name(),
-                                            resolveCommentContent(comment),
-                                            comment.getUser().getId(),
-                                            comment.getUser().getNickname(),
-                                            s3AssetUrlResolver.resolvePublicUrlOrNull(
-                                                    comment.getUser().getProfileImageUrl()),
-                                            comment.isAuthor(userId),
-                                            countCommentLikes(comment.getId()),
-                                            comment.getCreatedAt(),
-                                            comment.getUpdatedAt());
-                                })
-                        .filter(reply -> reply != null)
-                        .toList();
+    private Map<Long, Integer> countReplyLikes(List<Long> ids) {
+        Map<Long, Integer> counts = new HashMap<>();
+        if (!ids.isEmpty()) {
+            for (var count : reactionRepository.countByTargets(
+                    ReactionTargetType.COMMENT, ReactionType.LIKE, ids)) {
+                counts.put(count.getTargetId(), Math.toIntExact(count.getTotal()));
+            }
+        }
+        return counts;
+    }
 
-        int totalElements = replies.size();
-        int fromIndex = Math.min(pageNumber * pageSize, totalElements);
-        int toIndex = Math.min(fromIndex + pageSize, totalElements);
-        boolean hasNext = toIndex < totalElements;
-
-        return new GetCommentReplyListResult(
-                replies.subList(fromIndex, toIndex),
-                pageNumber,
-                pageSize,
-                totalElements,
-                calculateTotalPages(totalElements, pageSize),
-                hasNext);
+    private CommentReplySummary toReply(
+            Comment comment, RootResolution root, Long userId, Map<Long, Integer> likes) {
+        return new CommentReplySummary(
+                comment.getId(), comment.getParentComment().getId(), root.replyToCommentId(),
+                root.replyToNickname(), root.depth(), comment.getStatus().name(),
+                resolveCommentContent(comment), comment.getUser().getId(),
+                comment.getUser().getNickname(),
+                s3AssetUrlResolver.resolvePublicUrlOrNull(comment.getUser().getProfileImageUrl()),
+                comment.isAuthor(userId), likes.getOrDefault(comment.getId(), 0),
+                comment.getCreatedAt(), comment.getUpdatedAt());
     }
 
     public UpdateCommentResult updateComment(Long userId, Long commentId, String content) {
