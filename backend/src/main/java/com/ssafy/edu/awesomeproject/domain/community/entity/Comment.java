@@ -28,6 +28,12 @@ public class Comment extends BaseEntity {
     @JoinColumn(name = "parent_comment_id")
     private Comment parentComment;
 
+    @Column(name = "root_comment_id")
+    private Long rootCommentId;
+
+    @Column(name = "reply_depth")
+    private Integer replyDepth;
+
     @Column(name = "content", nullable = false, columnDefinition = "TEXT")
     private String content;
 
@@ -42,6 +48,12 @@ public class Comment extends BaseEntity {
         this.post = post;
         this.user = user;
         this.parentComment = parentComment;
+        if (parentComment != null) {
+            this.rootCommentId = parentComment.getParentComment() == null
+                    ? parentComment.getId() : parentComment.getRootCommentId();
+            this.replyDepth = parentComment.getParentComment() == null
+                    ? 1 : Math.addExact(parentComment.getReplyDepth(), 1);
+        }
         this.content = content;
         this.status = CommentStatus.ACTIVE;
         this.deletedAt = null;

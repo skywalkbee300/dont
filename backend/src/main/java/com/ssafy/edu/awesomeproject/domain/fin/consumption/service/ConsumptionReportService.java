@@ -34,7 +34,10 @@ import java.util.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @Slf4j
@@ -56,6 +59,7 @@ public class ConsumptionReportService {
     private final ObjectMapper objectMapper;
     private final Clock applicationClock;
     private final NotificationService notificationService;
+    private final PlatformTransactionManager transactionManager;
 
     public MonthlyReportResponse generateMonthlyReport(
             Long userId,
@@ -149,6 +153,7 @@ public class ConsumptionReportService {
         return toResponse(report);
     }
 
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public JustificationEvaluationResponse evaluateAndSaveJustification(
             Long userId, String targetMonthText, String message) {
         LocalDate targetMonth = toMonthStart(targetMonthText);
@@ -157,28 +162,32 @@ public class ConsumptionReportService {
         ConsumptionAiClient.JustificationEvaluation evaluation =
                 consumptionAiClient.evaluateJustification(userId, targetYearMonth, message);
 
-        Map<String, Object> context =
-                monthlyReportRepository
-                        .findTopByUserIdAndReportMonthAndIsLatestTrue(userId, targetMonth)
-                        .map(FinConsumptionMonthlyReport::getReportPayload)
-                        .orElse(Map.of());
+        TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+        FinConsumptionJustification saved = transaction.execute(status -> {
+            Map<String, Object> context =
+                    monthlyReportRepository
+                            .findTopByUserIdAndReportMonthAndIsLatestTrue(userId, targetMonth)
+                            .map(FinConsumptionMonthlyReport::getReportPayload)
+                            .orElse(Map.of());
 
-        FinConsumptionJustification saved =
-                justificationRepository.save(
-                        FinConsumptionJustification.builder()
-                                .userId(userId)
-                                .targetMonth(targetMonth)
-                                .userMessage(message)
-                                .aiResponse(evaluation.response())
-                                .isValid(evaluation.valid())
-                                .contextPayload(context)
-                                .build());
+            return justificationRepository.save(
+                    FinConsumptionJustification.builder()
+                            .userId(userId)
+                            .targetMonth(targetMonth)
+                            .userMessage(message)
+                            .aiResponse(evaluation.response())
+                            .isValid(evaluation.valid())
+                            .contextPayload(context)
+                            .build());
+        });
 
         MonthlyReportResponse regeneratedReport = null;
         boolean reportRegenerated = false;
         if (evaluation.valid()) {
+            // Python reads the explanation over a separate database connection.
             regeneratedReport =
-                    generateMonthlyReport(userId, targetMonth, MonthlyReportGenerationSource.RETRY);
+                    transaction.execute(status ->
+                            generateMonthlyReport(userId, targetMonth, MonthlyReportGenerationSource.RETRY));
             reportRegenerated = true;
         }
 
